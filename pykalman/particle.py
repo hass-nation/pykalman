@@ -12,7 +12,7 @@ non-Gaussian noise, together with a particle backward-simulation smoother
 The state-space model assumes *additive* Gaussian noise:
 
     x_0   ~  Normal(mu_0, Sigma_0)
-    x_t   =  f_t(x_{t-1})  +  Normal(0, Q)     (transition)
+    x_t+1 =  f_t(x_t)      +  Normal(0, Q)     (transition)
     z_t   =  g_t(x_t)      +  Normal(0, R)     (observation)
 
 For fully general (non-additive) noise use the UnscentedKalmanFilter or
@@ -35,8 +35,6 @@ import numpy as np
 from scipy import special
 
 from .utils import array1d, array2d, check_random_state, get_params
-from .standard import _arg_or_default, _determine_dimensionality
-
 
 # ---------------------------------------------------------------------------
 # Low-level helpers
@@ -59,6 +57,7 @@ def _systematic_resample(weights, rng):
     N = len(weights)
     positions = (rng.uniform() + np.arange(N)) / N
     cumsum = np.cumsum(weights)
+    cumsum[-1] = 1.0  # rounding errors must not leave a position above the sum
     return np.searchsorted(cumsum, positions)
 
 
@@ -86,8 +85,10 @@ def _particle_filter(
 
     Parameters
     ----------
-    Z : ndarray, shape (T, n_dim_obs)
-    transition_functions : list of T callables  f_t: (n_dim_state,) -> (n_dim_state,)
+    Z : masked array, shape (T, n_dim_obs)
+        A time step with any masked entry is treated as missing.
+    transition_functions : list of T-1 callables  f_t: (n_dim_state,) -> (n_dim_state,)
+        ``transition_functions[t]`` propagates from time ``t`` to ``t + 1``.
     observation_functions : list of T callables  g_t: (n_dim_state,) -> (n_dim_obs,)
     Q : ndarray, shape (n_dim_state, n_dim_state)  transition covariance
     R : ndarray, shape (n_dim_obs, n_dim_obs)  observation covariance
@@ -127,28 +128,30 @@ def _particle_filter(
     weights_all = [] if store_particles else None
 
     for t in range(T):
-        f_t = transition_functions[t]
-        g_t = observation_functions[t]
-
         # --- Propagate through transition ---
-        propagated = np.empty_like(particles)
-        for i in range(N):
-            propagated[i] = f_t(particles[i])
-        noise = rng.standard_normal((N, n_state)) @ Q_chol.T
-        particles = propagated + noise
+        # The initial particles are draws of the state at the first observation.
+        if t > 0:
+            f_t = transition_functions[t - 1]
+            propagated = np.empty_like(particles)
+            for i in range(N):
+                propagated[i] = f_t(particles[i])
+            noise = rng.standard_normal((N, n_state)) @ Q_chol.T
+            particles = propagated + noise
 
         # --- Observation update (log-weight increment) ---
-        pred_obs = np.empty((N, Z.shape[1]))
-        for i in range(N):
-            pred_obs[i] = g_t(particles[i])
+        if not np.any(np.ma.getmaskarray(Z[t])):
+            g_t = observation_functions[t]
+            pred_obs = np.empty((N, Z.shape[1]))
+            for i in range(N):
+                pred_obs[i] = g_t(particles[i])
 
-        diff = Z[t] - pred_obs                           # (N, n_obs)
-        log_liks = -0.5 * (
-            np.einsum("ni,ij,nj->n", diff, R_inv, diff)
-            + log_det_R
-            + Z.shape[1] * np.log(2.0 * np.pi)
-        )
-        log_weights = log_weights + log_liks
+            diff = np.asarray(Z[t]) - pred_obs           # (N, n_obs)
+            log_liks = -0.5 * (
+                np.einsum("ni,ij,nj->n", diff, R_inv, diff)
+                + log_det_R
+                + Z.shape[1] * np.log(2.0 * np.pi)
+            )
+            log_weights = log_weights + log_liks
 
         # Numerically stable normalisation.
         log_weights -= special.logsumexp(log_weights)
@@ -192,7 +195,7 @@ def _particle_smoother(
     ----------
     particles_all : list of T arrays, each (N, n_dim_state)
     weights_all : list of T arrays, each (N,)
-    transition_functions : list of T callables
+    transition_functions : list of T-1 callables
     Q : ndarray, shape (n_dim_state, n_dim_state)
     n_smooth : int
         Number of backward trajectories to sample.
@@ -221,7 +224,7 @@ def _particle_smoother(
 
     # --- Backward pass ---
     for t in range(T - 2, -1, -1):
-        f_next = transition_functions[t + 1]
+        f_next = transition_functions[t]
         filt_particles = particles_all[t]     # (N, n_state)
         log_w_t = np.log(weights_all[t] + 1e-300)
 
@@ -264,7 +267,7 @@ class ParticleFilter:
     .. math::
 
         x_0   &\sim \mathcal{N}(\mu_0, \Sigma_0) \\
-        x_t   &= f_t(x_{t-1}) + \mathcal{N}(0, Q) \\
+        x_{t+1} &= f_t(x_t) + \mathcal{N}(0, Q) \\
         z_t   &= g_t(x_t)     + \mathcal{N}(0, R)
 
     The filter uses Sequential Importance Resampling (SIR): at each step
@@ -278,8 +281,8 @@ class ParticleFilter:
 
     Parameters
     ----------
-    transition_functions : callable or list of T callables
-        ``f_t(x)`` maps a state vector to the next expected state.
+    transition_functions : callable or list of T-1 callables
+        ``f_t(x)`` maps the state at time ``t`` to the expected state at ``t + 1``.
         A single callable is broadcast over all time steps.
     observation_functions : callable or list of T callables
         ``g_t(x)`` maps a state vector to the expected observation.
@@ -372,9 +375,22 @@ class ParticleFilter:
                 )
             return fns
 
-        f_list = _broadcast(self.transition_functions, T)
+        f_list = self.transition_functions
+        if not callable(f_list) and len(f_list) == T > 1:
+            f_list = f_list[:-1]  # the last transition leaves the sample
+        f_list = _broadcast(f_list, T - 1)
         g_list = _broadcast(self.observation_functions, T)
         return f_list, g_list, Q, R, mu_0, S_0
+
+    @staticmethod
+    def _parse_observations(Z):
+        """Return Z as a 2-d masked array."""
+        Z = np.ma.asarray(Z, dtype=float)
+        if Z.ndim == 1:
+            Z = Z[:, None]
+        if np.any(np.isnan(np.ma.compressed(Z))):
+            raise ValueError("Z contains NaN. Mask missing observations instead.")
+        return Z
 
     def filter(self, Z):
         """Apply the SIR particle filter to an observation sequence.
@@ -382,7 +398,8 @@ class ParticleFilter:
         Parameters
         ----------
         Z : array_like, shape (T, n_dim_obs)
-            Observation sequence.
+            Observation sequence.  A time step with any masked entry is treated as
+            missing.
 
         Returns
         -------
@@ -391,9 +408,7 @@ class ParticleFilter:
         filtered_state_covs : ndarray, shape (T, n_dim_state, n_dim_state)
             Particle-weighted posterior covariance at each time step.
         """
-        Z = np.asarray(Z, dtype=float)
-        if Z.ndim == 1:
-            Z = Z[:, None]
+        Z = self._parse_observations(Z)
 
         rng = check_random_state(self.random_state)
         f_list, g_list, Q, R, mu_0, S_0 = self._parse_params(Z)
@@ -414,7 +429,8 @@ class ParticleFilter:
         Parameters
         ----------
         Z : array_like, shape (T, n_dim_obs)
-            Observation sequence.
+            Observation sequence.  A time step with any masked entry is treated as
+            missing.
 
         Returns
         -------
@@ -424,9 +440,7 @@ class ParticleFilter:
         smoothed_state_covs : ndarray, shape (T, n_dim_state, n_dim_state)
             Monte Carlo estimate of the posterior covariance.
         """
-        Z = np.asarray(Z, dtype=float)
-        if Z.ndim == 1:
-            Z = Z[:, None]
+        Z = self._parse_observations(Z)
 
         rng = check_random_state(self.random_state)
         f_list, g_list, Q, R, mu_0, S_0 = self._parse_params(Z)
@@ -486,7 +500,8 @@ class ParticleFilter:
         for t in range(n_timesteps):
             states[t] = x
             observations[t] = g_list[t](x) + R_chol @ rng.standard_normal(n_obs)
-            x = f_list[t](x) + Q_chol @ rng.standard_normal(n_state)
+            if t < n_timesteps - 1:
+                x = f_list[t](x) + Q_chol @ rng.standard_normal(n_state)
 
         return states, observations
 

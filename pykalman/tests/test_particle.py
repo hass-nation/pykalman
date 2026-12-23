@@ -10,8 +10,6 @@ from numpy.testing import assert_allclose
 from pykalman.particle import (
     ParticleFilter,
     _systematic_resample,
-    _particle_filter,
-    _particle_smoother,
 )
 
 
@@ -283,7 +281,7 @@ def test_filter_list_of_functions():
 
 def test_filter_2d_state():
     """2-D state, 1-D observation."""
-    T, n_state, n_obs = 50, 2, 1
+    T = 50
     A = np.array([[0.9, 0.1], [0.0, 0.8]])
     H = np.array([[1.0, 0.0]])
     f = lambda x: A @ x
@@ -347,3 +345,75 @@ def test_get_params_contains_key_attributes():
     p = pf.get_params()
     assert "n_particles" in p
     assert "resampling_threshold" in p
+
+
+# ---------------------------------------------------------------------------
+# Timing convention and missing observations
+# ---------------------------------------------------------------------------
+
+
+def _informative_prior_models(**kwargs):
+    """The same linear model as a particle filter and as a Kalman filter."""
+    from pykalman import KalmanFilter
+
+    pf = ParticleFilter(
+        lambda x: 0.5 * x, lambda x: x, [[0.1]], [[0.5]], [4.0], [[1.0]],
+        random_state=0, **kwargs,
+    )
+    kf = KalmanFilter(
+        [[0.5]], [[1.0]], [[0.1]], [[0.5]],
+        initial_state_mean=[4.0], initial_state_covariance=[[1.0]],
+    )
+    return pf, kf
+
+
+def _masked_observations(pf):
+    _, z = pf.sample(8)
+    z = np.ma.array(z)
+    z[3] = np.ma.masked
+    z[6] = np.ma.masked
+    return z
+
+
+def test_filter_matches_kalman_with_informative_prior():
+    """The initial state is the state at the first observation."""
+    pf, kf = _informative_prior_models(n_particles=20000)
+    z = _masked_observations(pf)
+    means, covs = pf.filter(z)
+    kf_means, kf_covs = kf.filter(z)
+    assert_allclose(means, kf_means, atol=0.03)
+    assert_allclose(covs, kf_covs, atol=0.03)
+
+
+def test_smooth_matches_kalman_with_informative_prior():
+    pf, kf = _informative_prior_models(n_particles=1500, n_smooth=1000)
+    z = _masked_observations(pf)
+    means, covs = pf.smooth(z)
+    kf_means, kf_covs = kf.smooth(z)
+    assert_allclose(means, kf_means, atol=0.08)
+    assert_allclose(covs, kf_covs, atol=0.08)
+
+
+def test_time_varying_transitions_match_kalman():
+    from pykalman import KalmanFilter
+
+    slopes = [0.2, 1.5, -1.0, 0.7]
+    fs = [lambda x, a=a: a * x for a in slopes]
+    z = np.array([[3.0], [1.0], [1.0], [-1.0], [0.0]])
+    kf = KalmanFilter(
+        np.array(slopes)[:, None, None], [[1.0]], [[0.1]], [[0.5]],
+        initial_state_mean=[4.0], initial_state_covariance=[[1.0]],
+    )
+    # An unused transition out of the last time step is accepted
+    for f_list in (fs, fs + [lambda x: 100 * x]):
+        pf = ParticleFilter(
+            f_list, lambda x: x, [[0.1]], [[0.5]], [4.0], [[1.0]],
+            n_particles=20000, random_state=0,
+        )
+        assert_allclose(pf.filter(z)[0], kf.filter(z)[0], atol=0.03)
+
+
+def test_nan_observations_raise():
+    pf, _ = _informative_prior_models()
+    with pytest.raises(ValueError, match="Mask missing observations"):
+        pf.filter(np.array([1.0, np.nan]))
